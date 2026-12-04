@@ -274,6 +274,14 @@ class ChainlitEmitter(BaseChainlitEmitter):
         message = Message.from_dict(step_dict)
         # Overwrite the created_at timestamp with the current time
         message.created_at = utc_now()
+
+        # Attach uploaded elements before adding the message to the chat
+        # context so ChatContext.add() can freeze the model-only attachment
+        # snippet into message.metadata (which is persisted with the step).
+        elements = self._build_message_elements(file_refs)
+        if elements:
+            message.elements = elements
+
         chat_context.add(message)
 
         asyncio.create_task(message._create())
@@ -282,29 +290,7 @@ class ChainlitEmitter(BaseChainlitEmitter):
             self.session.has_first_interaction = True
             asyncio.create_task(self.init_thread(message.content))
 
-        if file_refs:
-            files = [
-                self.session.files[file["id"]]
-                for file in file_refs
-                if file["id"] in self.session.files
-            ]
-
-            elements = [
-                Element.from_dict(
-                    {
-                        "id": file["id"],
-                        "name": file["name"],
-                        "path": str(file["path"]),
-                        "chainlitKey": file["id"],
-                        "display": "inline",
-                        "type": Element.infer_type_from_mime(file["type"]),
-                        "mime": file["type"],
-                    }
-                )
-                for file in files
-            ]
-
-            message.elements = elements
+        if elements:
 
             async def send_elements():
                 for element in message.elements:
@@ -313,6 +299,34 @@ class ChainlitEmitter(BaseChainlitEmitter):
             asyncio.create_task(send_elements())
 
         return message
+
+    def _build_message_elements(
+        self, file_refs: Optional[List[FileReference]]
+    ) -> List[Element]:
+        """Reconstruct the Element objects referenced by a client message."""
+        if not file_refs:
+            return []
+
+        files = [
+            self.session.files[file["id"]]
+            for file in file_refs
+            if file["id"] in self.session.files
+        ]
+
+        return [
+            Element.from_dict(
+                {
+                    "id": file["id"],
+                    "name": file["name"],
+                    "path": str(file["path"]),
+                    "chainlitKey": file["id"],
+                    "display": "inline",
+                    "type": Element.infer_type_from_mime(file["type"]),
+                    "mime": file["type"],
+                }
+            )
+            for file in files
+        ]
 
     async def send_ask_user(
         self, step_dict: StepDict, spec: AskSpec, raise_on_timeout=False

@@ -1,8 +1,9 @@
+import csv
 import json
 import mimetypes
 import uuid
 from enum import Enum
-from io import BytesIO
+from io import BytesIO, StringIO
 from typing import (
     Any,
     ClassVar,
@@ -10,6 +11,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     TypedDict,
     TypeVar,
     Union,
@@ -44,6 +46,162 @@ ElementType = Literal[
 ]
 ElementDisplay = Literal["inline", "side", "page"]
 ElementSize = Literal["small", "medium", "large"]
+
+# Maximum number of data rows (header excluded) rendered into the model-only
+# context representation of tabular elements (uploaded CSVs / Dataframes).
+ELEMENT_CONTEXT_MAX_TABLE_ROWS = 20
+# Maximum length of a single cell rendered into the model context.
+ELEMENT_CONTEXT_MAX_CELL_CHARS = 200
+# Maximum number of characters kept from plain-text attachments in context.
+ELEMENT_CONTEXT_MAX_TEXT_CHARS = 4000
+
+TEXT_FILE_MIME_PREFIXES = ("text/",)
+TEXT_FILE_MIME_TYPES = {
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/yaml",
+    "application/x-yaml",
+}
+TEXT_FILE_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".json",
+    ".py",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".log",
+    ".xml",
+    ".sql",
+    ".sh",
+    ".bash",
+    ".go",
+    ".rs",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".cc",
+    ".rb",
+    ".php",
+    ".swift",
+    ".kt",
+    ".kts",
+    ".scala",
+    ".r",
+    ".ipynb",
+    ".env",
+}
+
+
+def _clip_context_cell(value: Any) -> str:
+    """Render one table cell as a short string for the model context."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    else:
+        text = str(value)
+    if len(text) > ELEMENT_CONTEXT_MAX_CELL_CHARS:
+        return text[:ELEMENT_CONTEXT_MAX_CELL_CHARS] + "…"
+    return text
+
+
+def render_table_context(
+    name: Optional[str],
+    columns: Sequence[Any],
+    rows: Sequence[Sequence[Any]],
+    max_rows: int = ELEMENT_CONTEXT_MAX_TABLE_ROWS,
+) -> str:
+    """Render tabular data as header-prefixed CSV text with a row cap.
+
+    This is the model-only counterpart of the ``orient="split"`` JSON stored
+    in ``Dataframe.content`` (which remains the UI/persistence contract).
+    """
+    output = StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow([_clip_context_cell(column) for column in columns])
+
+    total_rows = len(rows)
+    row_limit = max(0, max_rows)
+    for row in rows[:row_limit]:
+        writer.writerow([_clip_context_cell(cell) for cell in row])
+
+    title = f"Table attachment: {name}" if name else "Table attachment"
+    parts = [f"[{title}]", output.getvalue().rstrip("\n")]
+    shown_rows = min(total_rows, row_limit)
+    if total_rows > shown_rows:
+        parts.append(
+            f"(showing {shown_rows} of {total_rows} data rows; "
+            "the remaining rows are omitted)"
+        )
+    return "\n".join(parts)
+
+
+def _decode_context_bytes(data: bytes) -> str:
+    """Decode uploaded text bytes, tolerating common CSV encodings."""
+    for encoding in ("utf-8-sig", "gb18030", "utf-8"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _read_element_context_source(element: "Element") -> Optional[str]:
+    """Read the textual source of an element from path/content (sync)."""
+    if element.path:
+        try:
+            with open(element.path, "rb") as handle:
+                return _decode_context_bytes(handle.read())
+        except OSError:
+            return None
+    content = element.content
+    if isinstance(content, (bytes, bytearray)):
+        return _decode_context_bytes(bytes(content))
+    if isinstance(content, str):
+        return content
+    return None
+
+
+def _render_text_context(name: Optional[str], text: str) -> str:
+    """Render a plain-text attachment, capped to the context budget."""
+    total_chars = len(text)
+    if total_chars > ELEMENT_CONTEXT_MAX_TEXT_CHARS:
+        text = (
+            text[:ELEMENT_CONTEXT_MAX_TEXT_CHARS]
+            + f"\n... (truncated; {total_chars} characters total)"
+        )
+    title = f"Text attachment: {name}" if name else "Text attachment"
+    return f"[{title}]\n{text}"
+
+
+def _render_csv_context(name: Optional[str], text: str) -> Optional[str]:
+    """Parse CSV text and render it as header rows with a row cap."""
+    try:
+        rows = list(csv.reader(StringIO(text)))
+    except csv.Error:
+        return None
+    rows = [row for row in rows if any(cell.strip() for cell in row)]
+    if not rows:
+        return None
+    return render_table_context(name, rows[0], rows[1:])
 
 
 class ElementDict(TypedDict, total=False):
@@ -126,6 +284,103 @@ class Element:
             }
         )
         return _dict
+
+    def to_context_text(self) -> Optional[str]:
+        """Return a model-facing, text-only representation of this element.
+
+        This outlet is intentionally separate from :meth:`to_dict`: ``to_dict``
+        is the persistence and frontend rendering contract and must not gain
+        extra keys. ``ChatContext`` freezes the returned snippet into the
+        owning message's metadata so attachment context survives reloads.
+
+        The method is synchronous and never raises: context assembly must
+        keep working even if an attachment cannot be read or parsed.
+        """
+        try:
+            return self._build_context_text()
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            logger.debug(
+                "Failed to build context text for element %s: %s",
+                self.name,
+                exc,
+            )
+            return f"[{self.type or 'file'} attachment: {self.name or 'unnamed'}]"
+
+    # Shorter alias for callers that prefer ``element.to_context()``.
+    to_context = to_context_text
+
+    def _build_context_text(self) -> Optional[str]:
+        name = self.name or "unnamed"
+        element_type = self.type or "file"
+
+        if element_type == "image":
+            # Images carry no text the model can read here; keep only the name
+            # so the model knows an image was attached.
+            return f"[Image attachment: {name}]"
+
+        if element_type == "pdf":
+            # PDFs are not parsed into context: expose only the name and the
+            # page marker already known to the element.
+            page = getattr(self, "page", None)
+            page_suffix = f", page {page}" if page is not None else ""
+            return f"[PDF attachment: {name}{page_suffix}]"
+
+        if element_type == "dataframe":
+            return self._build_dataframe_context(name)
+
+        if element_type == "text":
+            if isinstance(self.content, str) and self.content:
+                return _render_text_context(self.name, self.content)
+            return f"[Text attachment: {name}]"
+
+        if element_type == "file":
+            if self._is_csv_file():
+                source = _read_element_context_source(self)
+                if source is not None:
+                    rendered = _render_csv_context(self.name, source)
+                    if rendered is not None:
+                        return rendered
+            if self._is_text_file():
+                source = _read_element_context_source(self)
+                if source:
+                    return _render_text_context(self.name, source)
+            # Binary or unknown files: name/type only, never dump raw bytes.
+            return f"[File attachment: {name}]"
+
+        # audio, video, tasklist, plotly, custom and future element types:
+        # expose a stable name/type marker instead of serialized payloads.
+        return f"[{element_type.title()} attachment: {name}]"
+
+    def _is_csv_file(self) -> bool:
+        mime = (self.mime or "").lower()
+        return "csv" in mime or (self.name or "").lower().endswith(".csv")
+
+    def _is_text_file(self) -> bool:
+        mime = (self.mime or "").lower()
+        if mime.startswith(TEXT_FILE_MIME_PREFIXES) or mime in TEXT_FILE_MIME_TYPES:
+            return True
+        lowered_name = (self.name or "").lower()
+        return any(
+            lowered_name.endswith(extension) for extension in TEXT_FILE_EXTENSIONS
+        )
+
+    def _build_dataframe_context(self, name: str) -> str:
+        # Dataframe.content is orient="split" JSON (pandas) or the equivalent
+        # columns/index/data JSON (polars). Turn it into header-bearing rows
+        # with a row cap instead of feeding the raw JSON to the model.
+        content = self.content
+        payload: Any = None
+        if isinstance(content, str):
+            try:
+                payload = json.loads(content)
+            except (ValueError, TypeError):
+                payload = None
+        if isinstance(payload, dict):
+            columns = payload.get("columns") or []
+            rows = payload.get("data") or []
+            if columns or rows:
+                return render_table_context(self.name, columns, rows)
+        return f"[Dataframe attachment: {name}]"
 
     @classmethod
     def from_dict(cls, e_dict: ElementDict):
