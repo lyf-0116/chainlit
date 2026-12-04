@@ -35,6 +35,28 @@ def mock_chainlit_context(session=None):
             context_var.reset(token)
 
 
+class _BlockingCreateDataLayer:
+    """Data layer whose create_step blocks until explicitly released."""
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.create_calls = 0
+        self.update_calls = 0
+        self.delete_calls = 0
+
+    async def create_step(self, step_dict):
+        self.create_calls += 1
+        self.entered.set()
+        await self.release.wait()
+
+    async def update_step(self, step_dict):
+        self.update_calls += 1
+
+    async def delete_step(self, step_id):
+        self.delete_calls += 1
+
+
 class TestMessageBase:
     """Test suite for MessageBase class."""
 
@@ -162,6 +184,9 @@ class TestMessageBase:
                 with patch(
                     "chainlit.message.get_data_layer", return_value=mock_data_layer
                 ):
+                    # Create the message first so update_step is dispatched
+                    # after (and ordered behind) the in-flight create_step.
+                    await msg.send()
                     with patch("asyncio.create_task") as mock_create_task:
                         await msg.update()
 
@@ -400,6 +425,111 @@ class TestMessage:
 
             assert msg.content == "test"
             ctx.emitter.stream_start.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestMessagePersistenceRaces:
+    """Regression tests for message persistence ordering and idempotency."""
+
+    async def test_send_waits_for_create_to_land(self):
+        with mock_chainlit_context():
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.message.get_data_layer", return_value=data_layer):
+                msg = Message(content="hi")
+                send_task = asyncio.create_task(msg.send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                assert not send_task.done()
+                assert msg.persisted is False
+
+                data_layer.release.set()
+                await asyncio.wait_for(send_task, timeout=1)
+
+                assert msg.persisted is True
+                assert data_layer.create_calls == 1
+
+    async def test_duplicate_create_reuses_in_flight_task(self):
+        with mock_chainlit_context():
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.message.get_data_layer", return_value=data_layer):
+                msg = Message(content="hi")
+                first = asyncio.create_task(msg.send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                # _create() while the first insert is still in flight.
+                second = asyncio.create_task(msg._create())
+                await asyncio.sleep(0)
+
+                data_layer.release.set()
+                await asyncio.wait_for(first, timeout=1)
+                await asyncio.wait_for(second, timeout=1)
+
+                assert data_layer.create_calls == 1
+                assert msg.persisted is True
+
+    async def test_update_waits_for_in_flight_create(self):
+        with mock_chainlit_context():
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.message.chat_context"):
+                with patch("chainlit.message.get_data_layer", return_value=data_layer):
+                    msg = Message(content="hi")
+                    send_task = asyncio.create_task(msg.send())
+                    await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                    update_task = asyncio.create_task(msg.update())
+                    await asyncio.sleep(0)
+                    assert data_layer.update_calls == 0
+
+                    data_layer.release.set()
+                    await asyncio.wait_for(send_task, timeout=1)
+                    await asyncio.wait_for(update_task, timeout=1)
+                    # update_step itself stays fire-and-forget; flush the loop.
+                    await asyncio.sleep(0)
+
+                    assert data_layer.create_calls == 1
+                    assert data_layer.update_calls == 1
+
+    async def test_remove_waits_for_in_flight_create(self):
+        with mock_chainlit_context():
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.message.chat_context"):
+                with patch("chainlit.message.get_data_layer", return_value=data_layer):
+                    msg = Message(content="hi", id="msg_remove")
+                    send_task = asyncio.create_task(msg.send())
+                    await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                    remove_task = asyncio.create_task(msg.remove())
+                    await asyncio.sleep(0)
+                    assert data_layer.delete_calls == 0
+
+                    data_layer.release.set()
+                    await asyncio.wait_for(send_task, timeout=1)
+                    await asyncio.wait_for(remove_task, timeout=1)
+                    # delete_step itself stays fire-and-forget; flush the loop.
+                    await asyncio.sleep(0)
+
+                    assert data_layer.create_calls == 1
+                    assert data_layer.delete_calls == 1
+
+    async def test_failed_create_allows_retry(self):
+        with mock_chainlit_context():
+            data_layer = AsyncMock()
+            data_layer.create_step = AsyncMock(side_effect=RuntimeError("boom"))
+            with patch("chainlit.message.chat_context"):
+                with patch("chainlit.message.get_data_layer", return_value=data_layer):
+                    with patch("chainlit.message.config") as mock_config:
+                        mock_config.code.author_rename = None
+                        msg = Message(content="hi")
+
+                        await msg.send()
+                        assert msg.persisted is False
+                        assert msg._create_task is None
+
+                        data_layer.create_step = AsyncMock()
+                        await msg.send()
+
+                        assert msg.persisted is True
+                        assert data_layer.create_step.await_count == 1
 
 
 class TestErrorMessage:

@@ -42,6 +42,33 @@ def stub_step(step: "Step") -> "StepDict":
     }
 
 
+def _schedule_coroutine(coro_factory, previous_task: Optional[asyncio.Task]):
+    """Schedule a coroutine on the session event loop.
+
+    When ``previous_task`` is provided, the new coroutine only starts once it
+    completed, keeping operations emitted from synchronous code (context
+    managers, sync user functions) in the same order they were scheduled.
+    """
+
+    async def _runner():
+        if previous_task is not None:
+            try:
+                await previous_task
+            except Exception:
+                pass
+        await coro_factory()
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    session_loop = context.loop
+    if running_loop is not session_loop:
+        return session_loop.create_task(_runner())
+    return asyncio.create_task(_runner())
+
+
 class StepDict(TypedDict, total=False):
     name: str
     type: StepType
@@ -196,6 +223,8 @@ class Step:
     auto_collapse: Optional[bool]
     elements: Optional[List[Element]]
     fail_on_persist_error: bool
+    _create_task: Optional[asyncio.Task]
+    _sync_chain_task: Optional[asyncio.Task]
 
     def __init__(
         self,
@@ -240,6 +269,13 @@ class Step:
         self.streaming = False
         self.persisted = False
         self.fail_on_persist_error = False
+        # Tracks the in-flight create_step persistence so update/remove wait
+        # for it instead of racing the insert. ``persisted`` flips to True only
+        # once the creation actually landed in the data layer.
+        self._create_task = None
+        # Chains lifecycle coroutines scheduled from synchronous code so they
+        # stay in send -> update -> remove order.
+        self._sync_chain_task = None
 
     def _clean_content(self, content):
         """
@@ -330,6 +366,50 @@ class Step:
         }
         return _dict
 
+    def _start_creation(self, step_dict: StepDict) -> Optional[asyncio.Task]:
+        """Start the create_step persistence task if none is in flight.
+
+        The task is created synchronously so concurrent send() calls share a
+        single insert; awaiting it is the caller's responsibility.
+        """
+        data_layer = get_data_layer()
+        if not data_layer or self.persisted or self._create_task is not None:
+            return self._create_task
+
+        async def _create():
+            try:
+                await data_layer.create_step(step_dict.copy())
+                self.persisted = True
+            except Exception as e:
+                if self.fail_on_persist_error:
+                    raise e
+                logger.error(f"Failed to persist step creation: {e!s}")
+
+        self._create_task = asyncio.create_task(_create())
+        return self._create_task
+
+    async def _await_creation(self):
+        """Wait for an in-flight create_step to land in the data layer.
+
+        Ensures update/delete never run before the insert, and surfaces a
+        failed creation so the step can be re-created on the next send()
+        instead of being silently considered persisted.
+        """
+        create_task = self._create_task
+        if create_task is None:
+            return
+
+        try:
+            await create_task
+        except Exception as e:
+            if self.fail_on_persist_error:
+                raise e
+        finally:
+            # Drop the reference once settled; a failed creation must allow a
+            # retry on the next send().
+            if self._create_task is create_task:
+                self._create_task = None
+
     async def update(self):
         """
         Update a step already sent to the UI.
@@ -342,7 +422,9 @@ class Step:
 
         if data_layer:
             try:
-                asyncio.create_task(data_layer.update_step(step_dict.copy()))
+                await self._await_creation()
+                if self.persisted:
+                    asyncio.create_task(data_layer.update_step(step_dict.copy()))
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -367,7 +449,9 @@ class Step:
 
         if data_layer:
             try:
-                asyncio.create_task(data_layer.delete_step(self.id))
+                await self._await_creation()
+                if self.persisted:
+                    asyncio.create_task(data_layer.delete_step(self.id))
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -378,7 +462,12 @@ class Step:
         return True
 
     async def send(self):
-        if self.persisted:
+        if self.persisted and self._create_task is None:
+            return self
+        if self._create_task is not None:
+            # A creation is still in flight (e.g. a duplicate send() while
+            # streaming). Wait for it instead of scheduling a second insert.
+            await self._await_creation()
             return self
 
         if config.code.author_rename:
@@ -389,16 +478,8 @@ class Step:
 
         step_dict = self.to_dict()
 
-        data_layer = get_data_layer()
-
-        if data_layer:
-            try:
-                asyncio.create_task(data_layer.create_step(step_dict.copy()))
-                self.persisted = True
-            except Exception as e:
-                if self.fail_on_persist_error:
-                    raise e
-                logger.error(f"Failed to persist step creation: {e!s}")
+        self._start_creation(step_dict)
+        await self._await_creation()
 
         tasks = [el.send(for_id=self.id) for el in self.elements]
         await asyncio.gather(*tasks)
@@ -493,7 +574,10 @@ class Step:
                 self.parent_id = parent_step.id
         local_steps.set(previous_steps + [self])
 
-        asyncio.create_task(self.send())
+        # Schedule on the tail of the previous lifecycle task so the UI
+        # always receives send() before update()/remove(), even though the
+        # synchronous body never awaits anything.
+        self._sync_chain_task = _schedule_coroutine(self.send, self._sync_chain_task)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -508,4 +592,4 @@ class Step:
             current_steps.remove(self)
             local_steps.set(current_steps)
 
-        asyncio.create_task(self.update())
+        self._sync_chain_task = _schedule_coroutine(self.update, self._sync_chain_task)

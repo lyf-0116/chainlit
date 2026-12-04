@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import uuid
 from unittest.mock import AsyncMock, Mock, patch
@@ -13,6 +14,34 @@ from chainlit.step import (
     step,
     stub_step,
 )
+
+
+class _BlockingCreateDataLayer:
+    """Data layer whose create_step blocks until explicitly released."""
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.create_calls = 0
+        self.update_calls = 0
+        self.delete_calls = 0
+
+    async def create_step(self, step_dict):
+        self.create_calls += 1
+        self.entered.set()
+        await self.release.wait()
+
+    async def update_step(self, step_dict):
+        self.update_calls += 1
+
+    async def delete_step(self, step_id):
+        self.delete_calls += 1
+
+    async def get_user(self, *args, **kwargs):
+        return None
+
+    async def create_user(self, *args, **kwargs):
+        return None
 
 
 @pytest.mark.asyncio
@@ -614,3 +643,142 @@ class TestStepEdgeCases:
 
             test_step.fail_on_persist_error = True
             assert test_step.fail_on_persist_error is True
+
+
+@pytest.mark.asyncio
+class TestStepPersistenceRaces:
+    """Regression tests for step persistence ordering and idempotency."""
+
+    async def test_send_waits_for_create_to_land(self, mock_chainlit_context):
+        """persisted must only be True once create_step actually completed."""
+        async with mock_chainlit_context:
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                send_task = asyncio.create_task(Step(name="raced").send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                # Creation is still in flight: the step must not claim persisted.
+                step = send_task
+                assert not step.done()
+
+                data_layer.release.set()
+                await asyncio.wait_for(send_task, timeout=1)
+
+                step = send_task.result()
+                assert step.persisted is True
+                assert data_layer.create_calls == 1
+
+    async def test_duplicate_send_does_not_insert_twice(self, mock_chainlit_context):
+        """A second send() during the create window reuses the in-flight task."""
+        async with mock_chainlit_context as ctx:
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                test_step = Step(name="duplicated")
+                first_send = asyncio.create_task(test_step.send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                second_send = asyncio.create_task(test_step.send())
+                await asyncio.sleep(0)
+
+                data_layer.release.set()
+                await asyncio.wait_for(first_send, timeout=1)
+                await asyncio.wait_for(second_send, timeout=1)
+
+                assert data_layer.create_calls == 1
+                assert test_step.persisted is True
+                # The in-flight duplicate must not emit a second UI event.
+                assert ctx.emitter.send_step.call_count == 1
+
+    async def test_update_waits_for_in_flight_create(self, mock_chainlit_context):
+        """update_step must not run before create_step has landed."""
+        async with mock_chainlit_context:
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                test_step = Step(name="ordered")
+                send_task = asyncio.create_task(test_step.send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                update_task = asyncio.create_task(test_step.update())
+                await asyncio.sleep(0)
+                assert data_layer.update_calls == 0
+
+                data_layer.release.set()
+                await asyncio.wait_for(send_task, timeout=1)
+                await asyncio.wait_for(update_task, timeout=1)
+                # update_step itself stays fire-and-forget; flush the loop.
+                await asyncio.sleep(0)
+
+                assert data_layer.create_calls == 1
+                assert data_layer.update_calls == 1
+
+    async def test_remove_waits_for_in_flight_create(self, mock_chainlit_context):
+        """delete_step must be sequenced after the in-flight create_step."""
+        async with mock_chainlit_context:
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                test_step = Step(name="removed")
+                send_task = asyncio.create_task(test_step.send())
+                await asyncio.wait_for(data_layer.entered.wait(), timeout=1)
+
+                remove_task = asyncio.create_task(test_step.remove())
+                await asyncio.sleep(0)
+                assert data_layer.delete_calls == 0
+
+                data_layer.release.set()
+                await asyncio.wait_for(send_task, timeout=1)
+                await asyncio.wait_for(remove_task, timeout=1)
+                # delete_step itself stays fire-and-forget; flush the loop.
+                await asyncio.sleep(0)
+
+                assert data_layer.create_calls == 1
+                assert data_layer.delete_calls == 1
+
+    async def test_failed_create_allows_retry(self, mock_chainlit_context):
+        """A failed create_step must not poison subsequent send() calls."""
+        async with mock_chainlit_context as ctx:
+            data_layer = AsyncMock()
+            data_layer.create_step = AsyncMock(side_effect=RuntimeError("boom"))
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                test_step = Step(name="retry")
+
+                await test_step.send()
+                assert test_step.persisted is False
+                assert test_step._create_task is None
+
+                data_layer.create_step = AsyncMock()
+                await test_step.send()
+
+                assert test_step.persisted is True
+                assert data_layer.create_step.await_count == 1
+                assert ctx.emitter.send_step.call_count == 2
+
+    async def test_update_without_data_layer_still_emits(self, mock_chainlit_context):
+        """Waiting on a missing create task must be a no-op."""
+        async with mock_chainlit_context as ctx:
+            test_step = Step(name="no_layer")
+            await test_step.update()
+            ctx.emitter.update_step.assert_called_once()
+
+    async def test_sync_context_manager_keeps_send_before_update(
+        self, mock_chainlit_context
+    ):
+        """Synchronous __enter__/__exit__ must preserve UI event ordering."""
+        async with mock_chainlit_context as ctx:
+            data_layer = _BlockingCreateDataLayer()
+            with patch("chainlit.step.get_data_layer", return_value=data_layer):
+                test_step = Step(name="sync_ordered")
+
+                try:
+                    with test_step:
+                        pass
+                finally:
+                    data_layer.release.set()
+
+                chain_task = test_step._sync_chain_task
+                assert chain_task is not None
+                await asyncio.wait_for(chain_task, timeout=1)
+
+                event_names = [call[0] for call in ctx.emitter.method_calls]
+                assert event_names.index("send_step") < event_names.index("update_step")
+                assert data_layer.create_calls == 1
+                assert data_layer.update_calls == 1

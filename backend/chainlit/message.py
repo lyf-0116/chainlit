@@ -37,7 +37,11 @@ class MessageBase(ABC):
     streaming = False
     created_at: Union[str, None] = None
     fail_on_persist_error: bool = False
+    # True only once the create_step call actually landed in the data layer.
     persisted = False
+    # Tracks the in-flight create_step so update/remove wait for the insert
+    # instead of racing it (0 rows affected on the data layer).
+    _create_task: Optional[asyncio.Task] = None
     is_error = False
     command: Optional[str] = None
     modes: Optional[Dict[str, str]] = None
@@ -49,6 +53,7 @@ class MessageBase(ABC):
 
     def __post_init__(self) -> None:
         self.thread_id = context.session.thread_id
+        self._create_task = None
 
         previous_steps = local_steps.get() or []
         parent_step = previous_steps[-1] if previous_steps else None
@@ -113,7 +118,9 @@ class MessageBase(ABC):
         data_layer = get_data_layer()
         if data_layer:
             try:
-                asyncio.create_task(data_layer.update_step(step_dict))
+                await self._await_creation()
+                if self.persisted:
+                    asyncio.create_task(data_layer.update_step(step_dict))
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -132,7 +139,9 @@ class MessageBase(ABC):
         data_layer = get_data_layer()
         if data_layer:
             try:
-                asyncio.create_task(data_layer.delete_step(step_dict["id"]))
+                await self._await_creation()
+                if self.persisted:
+                    asyncio.create_task(data_layer.delete_step(step_dict["id"]))
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
@@ -142,17 +151,50 @@ class MessageBase(ABC):
 
         return True
 
-    async def _create(self):
-        step_dict = self.to_dict()
+    def _start_creation(self, step_dict: StepDict) -> Optional[asyncio.Task]:
+        """Start the create_step task if none is in flight.
+
+        The task is created synchronously so duplicate send() calls share a
+        single insert for the same message id.
+        """
         data_layer = get_data_layer()
-        if data_layer and not self.persisted:
+        if not data_layer or self.persisted or self._create_task is not None:
+            return self._create_task
+
+        async def _create():
             try:
-                asyncio.create_task(data_layer.create_step(step_dict))
+                await data_layer.create_step(step_dict)
                 self.persisted = True
             except Exception as e:
                 if self.fail_on_persist_error:
                     raise e
                 logger.error(f"Failed to persist message creation: {e!s}")
+
+        self._create_task = asyncio.create_task(_create())
+        return self._create_task
+
+    async def _await_creation(self):
+        """Wait for an in-flight create_step and drop its reference."""
+        create_task = self._create_task
+        if create_task is None:
+            return
+
+        try:
+            await create_task
+        except Exception as e:
+            if self.fail_on_persist_error:
+                raise e
+        finally:
+            if self._create_task is create_task:
+                self._create_task = None
+
+    async def _create(self):
+        step_dict = self.to_dict()
+        if self._create_task is not None:
+            await self._await_creation()
+        else:
+            self._start_creation(step_dict)
+            await self._await_creation()
 
         return step_dict
 
